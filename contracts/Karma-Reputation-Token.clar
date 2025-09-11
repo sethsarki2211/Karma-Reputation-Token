@@ -8,6 +8,15 @@
 
 (define-fungible-token karma-token)
 
+(define-constant err-invalid-stake-amount (err u109))
+(define-constant err-stake-not-found (err u110))
+(define-constant err-stake-locked (err u111))
+(define-constant err-insufficient-pool-funds (err u112))
+
+(define-data-var stake-id-nonce uint u0)
+(define-data-var rewards-pool-balance uint u0)
+(define-data-var total-staked uint u0)
+
 (define-data-var verifiers (list 50 principal) (list))
 (define-data-var total-actions uint u0)
 (define-data-var action-id-nonce uint u0)
@@ -221,4 +230,105 @@
     total-verifiers: (len (var-get verifiers)),
     contract-owner: contract-owner
   }
+)
+
+
+(define-map user-stakes
+  { stake-id: uint }
+  {
+    user: principal,
+    amount: uint,
+    start-height: uint,
+    duration-blocks: uint,
+    reward-rate: uint,
+    claimed: bool
+  }
+)
+
+(define-map stake-duration-rates
+  { duration-blocks: uint }
+  { reward-rate: uint }
+)
+
+(define-read-only (get-stake-details (stake-id uint))
+  (map-get? user-stakes { stake-id: stake-id })
+)
+
+(define-read-only (get-staking-stats)
+  {
+    total-staked: (var-get total-staked),
+    rewards-pool: (var-get rewards-pool-balance),
+    active-stakes: (var-get stake-id-nonce)
+  }
+)
+
+(define-read-only (calculate-stake-rewards (stake-id uint))
+  (match (get-stake-details stake-id)
+    stake-data (let ((amount (get amount stake-data))
+                     (rate (get reward-rate stake-data)))
+                 (/ (* amount rate) u100))
+    u0
+  )
+)
+
+(define-public (initialize-rewards-pool)
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (map-set stake-duration-rates { duration-blocks: u1440 } { reward-rate: u5 })
+    (map-set stake-duration-rates { duration-blocks: u10080 } { reward-rate: u15 })
+    (map-set stake-duration-rates { duration-blocks: u43200 } { reward-rate: u30 })
+    (ok true)
+  )
+)
+
+(define-public (fund-rewards-pool (amount uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (try! (ft-transfer? karma-token amount tx-sender (as-contract tx-sender)))
+    (var-set rewards-pool-balance (+ (var-get rewards-pool-balance) amount))
+    (ok true)
+  )
+)
+
+(define-public (stake-karma (amount uint) (duration-blocks uint))
+  (let ((rate-data (map-get? stake-duration-rates { duration-blocks: duration-blocks }))
+        (new-stake-id (+ (var-get stake-id-nonce) u1)))
+    (asserts! (>= amount u10) err-invalid-stake-amount)
+    (asserts! (is-some rate-data) err-invalid-action)
+    (try! (ft-transfer? karma-token amount tx-sender (as-contract tx-sender)))
+    (map-set user-stakes
+      { stake-id: new-stake-id }
+      {
+        user: tx-sender,
+        amount: amount,
+        start-height: stacks-block-height,
+        duration-blocks: duration-blocks,
+        reward-rate: (get reward-rate (unwrap-panic rate-data)),
+        claimed: false
+      }
+    )
+    (var-set stake-id-nonce new-stake-id)
+    (var-set total-staked (+ (var-get total-staked) amount))
+    (update-user-activity tx-sender)
+    (ok new-stake-id)
+  )
+)
+
+(define-public (claim-staking-rewards (stake-id uint))
+  (let ((stake-data (unwrap! (get-stake-details stake-id) err-stake-not-found)))
+    (asserts! (is-eq tx-sender (get user stake-data)) err-owner-only)
+    (asserts! (not (get claimed stake-data)) err-already-verified)
+    (asserts! (>= stacks-block-height (+ (get start-height stake-data) (get duration-blocks stake-data))) err-stake-locked)
+    (let ((stake-amount (get amount stake-data))
+          (reward-amount (calculate-stake-rewards stake-id))
+          (total-return (+ stake-amount reward-amount)))
+      (asserts! (>= (var-get rewards-pool-balance) reward-amount) err-insufficient-pool-funds)
+      (try! (as-contract (ft-transfer? karma-token total-return tx-sender (get user stake-data))))
+      (map-set user-stakes { stake-id: stake-id } (merge stake-data { claimed: true }))
+      (var-set rewards-pool-balance (- (var-get rewards-pool-balance) reward-amount))
+      (var-set total-staked (- (var-get total-staked) stake-amount))
+      (update-user-activity tx-sender)
+      (ok total-return)
+    )
+  )
 )
