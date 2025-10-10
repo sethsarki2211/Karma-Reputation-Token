@@ -13,6 +13,13 @@
 (define-constant err-stake-locked (err u111))
 (define-constant err-insufficient-pool-funds (err u112))
 
+(define-constant err-invalid-delegation (err u113))
+(define-constant err-self-delegation (err u114))
+(define-constant err-delegation-not-found (err u115))
+(define-constant err-delegation-expired (err u116))
+
+(define-data-var delegation-id-nonce uint u0)
+
 (define-data-var stake-id-nonce uint u0)
 (define-data-var rewards-pool-balance uint u0)
 (define-data-var total-staked uint u0)
@@ -330,5 +337,84 @@
       (update-user-activity tx-sender)
       (ok total-return)
     )
+  )
+)
+
+(define-map karma-delegations
+  { delegation-id: uint }
+  {
+    delegator: principal,
+    delegate: principal,
+    voting-power: uint,
+    start-height: uint,
+    end-height: uint,
+    active: bool
+  }
+)
+
+(define-map user-delegations-out
+  { user: principal }
+  { delegation-ids: (list 20 uint) }
+)
+
+(define-map user-delegations-in
+  { user: principal }
+  { delegation-ids: (list 20 uint) }
+)
+
+(define-read-only (get-delegation (delegation-id uint))
+  (map-get? karma-delegations { delegation-id: delegation-id })
+)
+
+(define-read-only (get-user-delegated-power (user principal))
+  (let ((delegations-in (default-to { delegation-ids: (list) } (map-get? user-delegations-in { user: user }))))
+    (fold sum-active-delegations (get delegation-ids delegations-in) u0)
+  )
+)
+
+(define-private (sum-active-delegations (delegation-id uint) (total uint))
+  (match (get-delegation delegation-id)
+    delegation (if (and (get active delegation) (>= (get end-height delegation) stacks-block-height))
+                 (+ total (get voting-power delegation))
+                 total)
+    total
+  )
+)
+
+(define-read-only (get-total-voting-power (user principal))
+  (+ (ft-get-balance karma-token user) (get-user-delegated-power user))
+)
+
+(define-public (delegate-karma (delegate principal) (amount uint) (duration-blocks uint))
+  (begin
+    (asserts! (not (is-eq tx-sender delegate)) err-self-delegation)
+    (asserts! (>= (ft-get-balance karma-token tx-sender) amount) err-insufficient-karma)
+    (asserts! (> amount u0) err-invalid-delegation)
+    (asserts! (> duration-blocks u0) err-invalid-delegation)
+    (let ((new-delegation-id (+ (var-get delegation-id-nonce) u1))
+          (end-height (+ stacks-block-height duration-blocks)))
+      (map-set karma-delegations
+        { delegation-id: new-delegation-id }
+        {
+          delegator: tx-sender,
+          delegate: delegate,
+          voting-power: amount,
+          start-height: stacks-block-height,
+          end-height: end-height,
+          active: true
+        }
+      )
+      (var-set delegation-id-nonce new-delegation-id)
+      (ok new-delegation-id)
+    )
+  )
+)
+
+(define-public (revoke-delegation (delegation-id uint))
+  (let ((delegation (unwrap! (get-delegation delegation-id) err-delegation-not-found)))
+    (asserts! (is-eq tx-sender (get delegator delegation)) err-owner-only)
+    (asserts! (get active delegation) err-invalid-delegation)
+    (map-set karma-delegations { delegation-id: delegation-id } (merge delegation { active: false }))
+    (ok true)
   )
 )
