@@ -18,6 +18,15 @@
 (define-constant err-delegation-not-found (err u115))
 (define-constant err-delegation-expired (err u116))
 
+(define-constant err-bounty-not-found (err u117))
+(define-constant err-bounty-closed (err u118))
+(define-constant err-not-bounty-creator (err u119))
+(define-constant err-claim-not-found (err u120))
+(define-constant err-invalid-bounty (err u121))
+
+(define-data-var bounty-id-nonce uint u0)
+(define-data-var claim-id-nonce uint u0)
+
 (define-data-var delegation-id-nonce uint u0)
 
 (define-data-var stake-id-nonce uint u0)
@@ -415,6 +424,101 @@
     (asserts! (is-eq tx-sender (get delegator delegation)) err-owner-only)
     (asserts! (get active delegation) err-invalid-delegation)
     (map-set karma-delegations { delegation-id: delegation-id } (merge delegation { active: false }))
+    (ok true)
+  )
+)
+
+(define-map bounties
+  { bounty-id: uint }
+  {
+    creator: principal,
+    title: (string-ascii 100),
+    description: (string-ascii 300),
+    reward: uint,
+    deadline-height: uint,
+    active: bool,
+    claimed-by: (optional principal)
+  }
+)
+
+(define-map bounty-claims
+  { claim-id: uint }
+  {
+    bounty-id: uint,
+    claimer: principal,
+    proof: (string-ascii 200),
+    submission-height: uint,
+    verified: bool
+  }
+)
+
+(define-read-only (get-bounty (bounty-id uint))
+  (map-get? bounties { bounty-id: bounty-id })
+)
+
+(define-read-only (get-claim (claim-id uint))
+  (map-get? bounty-claims { claim-id: claim-id })
+)
+
+(define-public (create-bounty (title (string-ascii 100)) (description (string-ascii 300)) (reward uint) (duration-blocks uint))
+  (let ((new-bounty-id (+ (var-get bounty-id-nonce) u1)))
+    (asserts! (>= reward u10) err-invalid-bounty)
+    (asserts! (> duration-blocks u0) err-invalid-bounty)
+    (try! (ft-transfer? karma-token reward tx-sender (as-contract tx-sender)))
+    (map-set bounties
+      { bounty-id: new-bounty-id }
+      {
+        creator: tx-sender,
+        title: title,
+        description: description,
+        reward: reward,
+        deadline-height: (+ stacks-block-height duration-blocks),
+        active: true,
+        claimed-by: none
+      }
+    )
+    (var-set bounty-id-nonce new-bounty-id)
+    (update-user-activity tx-sender)
+    (ok new-bounty-id)
+  )
+)
+
+(define-public (submit-bounty-claim (bounty-id uint) (proof (string-ascii 200)))
+  (let ((bounty (unwrap! (get-bounty bounty-id) err-bounty-not-found))
+        (new-claim-id (+ (var-get claim-id-nonce) u1)))
+    (asserts! (get active bounty) err-bounty-closed)
+    (asserts! (<= stacks-block-height (get deadline-height bounty)) err-bounty-closed)
+    (map-set bounty-claims
+      { claim-id: new-claim-id }
+      { bounty-id: bounty-id, claimer: tx-sender, proof: proof, submission-height: stacks-block-height, verified: false }
+    )
+    (var-set claim-id-nonce new-claim-id)
+    (update-user-activity tx-sender)
+    (ok new-claim-id)
+  )
+)
+
+(define-public (verify-bounty-claim (claim-id uint))
+  (let ((claim (unwrap! (get-claim claim-id) err-claim-not-found))
+        (bounty (unwrap! (get-bounty (get bounty-id claim)) err-bounty-not-found)))
+    (asserts! (or (is-verifier tx-sender) (is-eq tx-sender (get creator bounty))) err-not-verifier)
+    (asserts! (get active bounty) err-bounty-closed)
+    (asserts! (not (get verified claim)) err-already-verified)
+    (try! (as-contract (ft-transfer? karma-token (get reward bounty) tx-sender (get claimer claim))))
+    (map-set bounty-claims { claim-id: claim-id } (merge claim { verified: true }))
+    (map-set bounties { bounty-id: (get bounty-id claim) } (merge bounty { active: false, claimed-by: (some (get claimer claim)) }))
+    (update-user-activity (get claimer claim))
+    (ok true)
+  )
+)
+
+(define-public (cancel-bounty (bounty-id uint))
+  (let ((bounty (unwrap! (get-bounty bounty-id) err-bounty-not-found)))
+    (asserts! (is-eq tx-sender (get creator bounty)) err-not-bounty-creator)
+    (asserts! (get active bounty) err-bounty-closed)
+    (asserts! (is-none (get claimed-by bounty)) err-bounty-closed)
+    (try! (as-contract (ft-transfer? karma-token (get reward bounty) tx-sender (get creator bounty))))
+    (map-set bounties { bounty-id: bounty-id } (merge bounty { active: false }))
     (ok true)
   )
 )
